@@ -28,6 +28,7 @@ add_lldb_library(lldbCore NO_PLUGIN_DEPENDENCIES
   AddressResolverFileLine.cpp
   BugReporter.cpp
   Communication.cpp
+  ConstraintRecorder.cpp
   DataFileCache.cpp
   Debugger.cpp
   DebuggerEvents.cpp

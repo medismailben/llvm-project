@@ -407,4 +407,23 @@ let Definition = "debugger", Path = "" in {
     Global,
     DefaultFalse,
     Desc<"Controls whether diagnostics can refer directly to the command input, drawing arrows to it. If false, diagnostics will echo the input.">;
+  def ConstraintEnforcement
+      : Property<"constraint-enforcement", "Enum">,
+        Global,
+        DefaultEnumValue<"eConstraintEnforcementDefault">,
+        EnumValues<"OptionEnumValues(g_constraint_enforcement_values)">,
+        Desc<"How LLDB handles code doing something that is not permitted "
+             "where it runs, such as resuming the process from a breakpoint "
+             "callback. 'default' uses the default LLDB was built with.">;
+  def ConstraintEnforcementOverrides
+      : Property<"constraint-enforcement-overrides", "Dictionary">,
+        Global,
+        ElementType<"Enum">,
+        EnumValues<"OptionEnumValues(g_constraint_enforcement_values)">,
+        Desc<"How LLDB handles violations of specific constraints, keyed by "
+             "constraint name, for example control-process, or by family "
+             "name, for example process-state-change, which covers every "
+             "constraint in the family. A constraint's entry takes precedence "
+             "over its family's, and both over constraint-enforcement; "
+             "'default' defers to the next of these.">;
 }

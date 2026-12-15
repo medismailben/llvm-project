@@ -34,6 +34,7 @@
 #include "lldb/Interpreter/CommandInterpreter.h"
 #include "lldb/Interpreter/CommandReturnObject.h"
 #include "lldb/Interpreter/OptionValue.h"
+#include "lldb/Interpreter/OptionValueDictionary.h"
 #include "lldb/Interpreter/OptionValueFileSpecList.h"
 #include "lldb/Interpreter/OptionValueLanguage.h"
 #include "lldb/Interpreter/OptionValueProperties.h"
@@ -52,10 +53,13 @@
 #include "lldb/Target/Thread.h"
 #include "lldb/Target/ThreadList.h"
 #include "lldb/Utility/AnsiTerminal.h"
+#include "lldb/Utility/ConstraintError.h"
 #include "lldb/Utility/Event.h"
+#include "lldb/Utility/Instrumentation.h"
 #include "lldb/Utility/LLDBLog.h"
 #include "lldb/Utility/Listener.h"
 #include "lldb/Utility/Log.h"
+#include "lldb/Utility/Policy.h"
 #include "lldb/Utility/State.h"
 #include "lldb/Utility/Stream.h"
 #include "lldb/Utility/StreamString.h"
@@ -69,6 +73,7 @@
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/iterator.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/Support/DynamicLibrary.h"
@@ -168,6 +173,23 @@ static constexpr OptionEnumValueElement g_dwim_print_verbosities[] = {
      "`expression` evaluation is used."},
     {eDWIMPrintVerbosityFull, "full",
      "Use full verbosity when running dwim-print."},
+};
+
+static constexpr OptionEnumValueElement g_constraint_enforcement_values[] = {
+    {eConstraintEnforcementDefault, "default",
+     "For constraint-enforcement, use the default LLDB was built with. For a "
+     "constraint's override, use its family's override, then "
+     "constraint-enforcement. For a family's override, use "
+     "constraint-enforcement."},
+    {eConstraintEnforcementOff, "off", "Don't check constraints."},
+    {eConstraintEnforcementShadow, "shadow",
+     "Record violations in statistics and the constraints log channel without "
+     "printing anything, and let the operation go ahead."},
+    {eConstraintEnforcementWarn, "warn",
+     "Record violations, report each one once as a warning, and let the "
+     "operation go ahead."},
+    {eConstraintEnforcementError, "error",
+     "Record violations and refuse the operation with an error."},
 };
 
 static constexpr OptionEnumValueElement s_stop_show_column_values[] = {
@@ -851,6 +873,166 @@ lldb::DWIMPrintVerbosity Debugger::GetDWIMPrintVerbosity() const {
                g_debugger_properties[idx].default_uint_value != 0));
 }
 
+static ConstraintEnforcement GetBuildDefaultConstraintEnforcement() {
+  // LLDBConfig.cmake only accepts these values.
+  return llvm::StringSwitch<ConstraintEnforcement>(
+             LLDB_CONSTRAINT_ENFORCEMENT_DEFAULT)
+      .Case("shadow", eConstraintEnforcementShadow)
+      .Case("warn", eConstraintEnforcementWarn)
+      .Case("error", eConstraintEnforcementError)
+      .Default(eConstraintEnforcementOff);
+}
+
+// The reporting mode has four levels, from most to least specific, and the
+// first one that isn't 'default' wins:
+// - The constraint's entry in constraint-enforcement-overrides, so a single
+//   constraint can be promoted or silenced on its own.
+// - Its family's entry there, so a user or an IDE can opt into a whole rule of
+//   thumb at once.
+// - constraint-enforcement, the mode for every constraint.
+// - LLDB_CONSTRAINT_ENFORCEMENT_DEFAULT, the mode LLDB was built with, so a
+//   distribution can choose its own default.
+ConstraintEnforcement
+Debugger::GetConstraintEnforcement(Constraint constraint) const {
+  const Constraint::Info &info = constraint.GetInfo();
+  ConstraintEnforcement mode = eConstraintEnforcementDefault;
+  if (const OptionValueDictionary *overrides =
+          m_collection_sp->GetPropertyAtIndexAsOptionValueDictionary(
+              ePropertyConstraintEnforcementOverrides)) {
+    for (llvm::StringRef name :
+         {info.name, Constraint::GetFamilyName(info.family)}) {
+      if (OptionValueSP value_sp = overrides->GetValueForKey(name))
+        mode = value_sp->GetValueAs<ConstraintEnforcement>().value_or(
+            eConstraintEnforcementDefault);
+      if (mode != eConstraintEnforcementDefault)
+        break;
+    }
+  }
+
+  if (mode == eConstraintEnforcementDefault) {
+    const uint32_t idx = ePropertyConstraintEnforcement;
+    mode = GetPropertyAtIndexAs<ConstraintEnforcement>(
+        idx, static_cast<ConstraintEnforcement>(
+                 g_debugger_properties[idx].default_uint_value));
+  }
+
+  if (mode == eConstraintEnforcementDefault)
+    mode = GetBuildDefaultConstraintEnforcement();
+  return mode;
+}
+
+/// The operation a violation names: the SB method the code called, or the
+/// chokepoint when no SB method is running on this thread.
+static llvm::StringRef
+GetViolatingOperation(const Constraint::ViolationSnapshot &violation) {
+  return violation.site.sb_entry.empty()
+             ? violation.site.chokepoint
+             : llvm::StringRef(violation.site.sb_entry);
+}
+
+/// The warning or refusal for \p violation, written for the author of the code
+/// that violated the constraint.
+static std::string
+FormatConstraintViolation(const Constraint::ViolationSnapshot &violation) {
+  const Constraint::Info &info = violation.constraint.GetInfo();
+  llvm::StringRef fix = violation.constraint.GetFix(violation.scope);
+
+  std::string message;
+  llvm::raw_string_ostream os(message);
+  os << GetViolatingOperation(violation)
+     << "() is not permitted here: " << info.explanation << ".\n";
+  os << "  constraint: " << Constraint::GetFamilyName(info.family) << " > "
+     << info.name;
+  if (violation.caller.owner) {
+    os << "\n  owner:      ";
+    if (!violation.caller.owner->kind.empty())
+      os << violation.caller.owner->kind << " ";
+    os << "'" << violation.caller.owner->name << "'";
+    if (!violation.caller.method.empty())
+      os << " in " << violation.caller.method;
+  }
+  os << "\n  instead:    " << fix << ".";
+  return message;
+}
+
+/// The one-line message of a refusal whose explanation was reported separately.
+static std::string
+FormatConstraintRefusal(const Constraint::ViolationSnapshot &violation) {
+  return llvm::formatv("{0}() was refused by the {1} constraint",
+                       GetViolatingOperation(violation),
+                       violation.constraint.GetName())
+      .str();
+}
+
+llvm::Error Debugger::CheckConstraint(Constraint constraint,
+                                      llvm::StringRef chokepoint,
+                                      const void *object) {
+  const Constraint::Info &info = constraint.GetInfo();
+  assert((!object || info.kind == Constraint::Kind::ByObject) &&
+         "only a ByObject constraint is checked for an object");
+
+  // This runs on every request for the operation, so the common case, where
+  // no scope applies the constraint, only tests one bit of the innermost
+  // policy. No scope applies a ByThreadState constraint: its chokepoint only
+  // calls this once it found the thread in the state the constraint names.
+  if (info.kind != Constraint::Kind::ByThreadState &&
+      !PolicyStack::Get().Current().AppliesConstraint(constraint))
+    return llvm::Error::success();
+
+  // Off must never walk the stack, so the mode is looked up before the
+  // snapshot is taken.
+  ConstraintEnforcement mode = GetConstraintEnforcement(constraint);
+  if (mode == eConstraintEnforcementOff)
+    return llvm::Error::success();
+
+  Constraint::ViolationSnapshot violation =
+      Constraint::ViolationSnapshot::Capture(constraint, chokepoint, object);
+  // Every policy whose scope applies this ByObject constraint was pushed for
+  // another object.
+  if (info.kind == Constraint::Kind::ByObject &&
+      violation.scope == Constraint::Scope::Base)
+    return llvm::Error::success();
+
+  violation.site.sb_entry = instrumentation::GetCurrentAPIMethod();
+  m_constraint_recorder.Record(violation, mode);
+
+  // The code that refused these before the rulebook existed keeps refusing
+  // them, whatever the mode, so they are only recorded here.
+  if (mode == eConstraintEnforcementShadow || info.existing)
+    return llvm::Error::success();
+
+  std::string message = FormatConstraintViolation(violation);
+  // Report once per constraint, scope, owner and mode, so that a chokepoint
+  // hit in a loop doesn't repeat the same message.
+  auto is_first_report = [&] {
+    std::lock_guard<std::mutex> guard(m_constraint_reports_mutex);
+    return m_constraint_reports
+        .emplace(constraint, violation.scope,
+                 violation.caller.owner ? violation.caller.owner->name
+                                        : std::string(),
+                 mode)
+        .second;
+  };
+
+  if (mode == eConstraintEnforcementWarn) {
+    if (is_first_report())
+      ReportWarning(message, GetID());
+    return llvm::Error::success();
+  }
+
+  // A command or an SB API client that asked for the operation gets the
+  // explanation in the error it gets back, and shows it. User code that LLDB
+  // called, such as a stop hook, can drop that error, so the explanation is
+  // reported instead, and the error only names what was refused. That way
+  // the explanation reaches the user exactly once either way.
+  if (!violation.caller.owner)
+    return llvm::make_error<ConstraintError>(message, message);
+  if (is_first_report())
+    ReportError(message, GetID());
+  return llvm::make_error<ConstraintError>(FormatConstraintRefusal(violation),
+                                           message);
+}
+
 bool Debugger::GetShowInlineDiagnostics() const {
   const uint32_t idx = ePropertyShowInlineDiagnostics;
   return GetPropertyAtIndexAs<bool>(
@@ -1205,9 +1387,25 @@ Debugger::Debugger(lldb::LogOutputCallback log_callback, void *baton)
   // text.
   llvm::sys::Process::UseANSIEscapeCodes(true);
 #endif
+
+  if (Diagnostics::Enabled())
+    m_constraint_artifact_id = Diagnostics::Instance().AddArtifactProvider(
+        llvm::formatv("constraints-{0}.json", GetID()).str(),
+        [this]() { return GetConstraintDiagnostics(); });
 }
 
 Debugger::~Debugger() { Clear(); }
+
+std::string Debugger::GetConstraintDiagnostics() {
+  llvm::json::Array entries;
+  for (const ConstraintRecorder::Entry &entry :
+       m_constraint_recorder.GetSnapshot())
+    entries.push_back(entry.ToJSON());
+  std::string content;
+  llvm::raw_string_ostream os(content);
+  os << llvm::formatv("{0:2}", llvm::json::Value(std::move(entries)));
+  return content;
+}
 
 void Debugger::Clear() {
   // Make sure we call this function only once. With the C++ global destructor
@@ -1219,6 +1417,10 @@ void Debugger::Clear() {
   //     static void Debugger::Destroy(lldb::DebuggerSP &debugger_sp);
   //     static void Debugger::Terminate();
   llvm::call_once(m_clear_once, [this]() {
+    if (m_constraint_artifact_id && Diagnostics::Enabled())
+      Diagnostics::Instance().RemoveArtifactProvider(*m_constraint_artifact_id);
+    m_constraint_artifact_id.reset();
+
     telemetry::ScopedDispatcher<telemetry::DebuggerInfo> helper(
         [this](lldb_private::telemetry::DebuggerInfo *info) {
           assert(this == info->debugger);

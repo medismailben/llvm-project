@@ -153,6 +153,14 @@ endif()
 # TableGen
 add_subdirectory(utils/TableGen)
 
+# Constraint.h includes the generated rulebook, and Policy.h and Debugger.h
+# include Constraint.h, so it is generated before any library, tool or unit test
+# that includes them.
+lldb_tablegen(include/lldb/Utility/Constraints.inc -gen-lldb-constraint-defs
+  SOURCE source/Utility/Constraints.td
+  TARGET LLDBConstraintsGen)
+list(APPEND LLVM_COMMON_DEPENDS LLDBConstraintsGen)
+
 add_subdirectory(source)
 add_subdirectory(tools)
 add_subdirectory(docs)

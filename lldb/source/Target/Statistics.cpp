@@ -8,6 +8,7 @@
 
 #include "lldb/Target/Statistics.h"
 
+#include "lldb/Core/ConstraintRecorder.h"
 #include "lldb/Core/Debugger.h"
 #include "lldb/Core/Module.h"
 #include "lldb/Core/PluginManager.h"
@@ -541,6 +542,17 @@ llvm::json::Value DebuggerStats::ReportStatistics(
   if (include_plugins) {
     global_stats.try_emplace("plugins", PluginManager::GetJSON());
   }
+
+  // Leave out the violations of constraints that are now off, so turning a
+  // constraint off also hides what was recorded for it.
+  json::Array json_constraints;
+  for (const ConstraintRecorder::Entry &entry :
+       debugger.GetConstraintRecorder().GetSnapshot())
+    if (debugger.GetConstraintEnforcement(entry.constraint) !=
+        eConstraintEnforcementOff)
+      json_constraints.emplace_back(entry.ToJSON());
+  if (!json_constraints.empty())
+    global_stats.try_emplace("constraints", std::move(json_constraints));
 
   return std::move(global_stats);
 }

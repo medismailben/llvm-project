@@ -51,7 +51,8 @@ enum class LLDBLog : Log::MaskType {
   Source = Log::ChannelFlag<32>,
   Disassembler = Log::ChannelFlag<33>,
   InstrumentationRuntime = Log::ChannelFlag<34>,
-  LLVM_MARK_AS_BITMASK_ENUM(InstrumentationRuntime),
+  Constraints = Log::ChannelFlag<35>,
+  LLVM_MARK_AS_BITMASK_ENUM(Constraints),
 };
 
 LLVM_ENABLE_BITMASK_ENUMS_IN_NAMESPACE();

@@ -10,6 +10,7 @@ add_lldb_unittest(UtilityTests
   ConstStringTest.cpp
   StringPoolTest.cpp
   CompletionRequestTest.cpp
+  ConstraintTest.cpp
   DataBufferTest.cpp
   DataEncoderTest.cpp
   DataExtractorTest.cpp

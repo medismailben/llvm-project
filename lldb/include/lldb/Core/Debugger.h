@@ -13,9 +13,14 @@
 #include <cstdint>
 
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
+#include <string>
+#include <tuple>
 #include <vector>
 
+#include "lldb/Core/ConstraintRecorder.h"
 #include "lldb/Core/DebuggerEvents.h"
 #include "lldb/Core/Diagnostics.h"
 #include "lldb/Core/FormatEntity.h"
@@ -35,6 +40,7 @@
 #include "lldb/Target/TargetList.h"
 #include "lldb/Utility/Broadcaster.h"
 #include "lldb/Utility/ConstString.h"
+#include "lldb/Utility/Constraint.h"
 #include "lldb/Utility/FileSpec.h"
 #include "lldb/Utility/Iterable.h"
 #include "lldb/Utility/Status.h"
@@ -424,6 +430,44 @@ public:
   bool SetTabSize(uint64_t tab_size);
 
   lldb::DWIMPrintVerbosity GetDWIMPrintVerbosity() const;
+
+  /// How violations of \p constraint are handled: its entry in
+  /// constraint-enforcement-overrides, else its family's entry there, else
+  /// constraint-enforcement, else LLDB_CONSTRAINT_ENFORCEMENT_DEFAULT. Never
+  /// eConstraintEnforcementDefault.
+  ConstraintEnforcement GetConstraintEnforcement(Constraint constraint) const;
+
+  /// Checks \p constraint at the chokepoint \p chokepoint, such as
+  /// "Process::Resume". Returns success when the operation may go ahead, and a
+  /// ConstraintError when LLDB refuses it.
+  ///
+  /// The operation violates \p constraint when a policy on the current
+  /// thread's PolicyStack applies it. For a ByObject constraint, \p object is
+  /// the object the operation is on, and a policy pushed for another object
+  /// doesn't apply the constraint to this one. A ByThreadState constraint
+  /// isn't applied by any scope, so the chokepoint only calls this when it
+  /// found the thread in the state the constraint names, and that is a
+  /// violation wherever it happens.
+  ///
+  /// The reporting mode, from GetConstraintEnforcement, decides what happens
+  /// to a violation: off ignores it, shadow only records it in the
+  /// ConstraintRecorder, warn also reports a warning, and error also refuses
+  /// the operation. Warnings and refusals are reported once per constraint,
+  /// scope, owner and mode. When user code that LLDB called asked for the
+  /// operation, which is when the violation has an owner, a refusal is
+  /// reported the same way and its error only names what was refused, since
+  /// that code can drop the error. Otherwise the error carries the full
+  /// explanation. Violations of constraints that existing
+  /// code already refuses are only ever recorded here.
+  llvm::Error CheckConstraint(Constraint constraint, llvm::StringRef chokepoint,
+                              const void *object = nullptr);
+
+  /// Everything CheckConstraint recorded in this debugger's session.
+  ConstraintRecorder &GetConstraintRecorder() { return m_constraint_recorder; }
+
+  /// The constraints file of a diagnostics bundle: every entry recorded so
+  /// far, as JSON.
+  std::string GetConstraintDiagnostics();
 
   bool GetEscapeNonPrintables() const;
 
@@ -824,6 +868,19 @@ protected:
                                                        // last resort.
   // It needs to get constructed before the target_list or any other member
   // that might want to broadcast through the debugger.
+
+  /// Declared before the target list so they outlive the processes, whose
+  /// chokepoints record into them while they are torn down.
+  /// @{
+  ConstraintRecorder m_constraint_recorder;
+  std::optional<Diagnostics::ArtifactProviderID> m_constraint_artifact_id;
+  /// The (constraint, scope, owner name, mode) keys already reported as a
+  /// warning or a refusal, so a chokepoint hit in a loop reports once.
+  std::mutex m_constraint_reports_mutex;
+  std::set<std::tuple<Constraint, Constraint::Scope, std::string,
+                      ConstraintEnforcement>>
+      m_constraint_reports;
+  /// @}
 
   TerminalState m_terminal_state;
   TargetList m_target_list;

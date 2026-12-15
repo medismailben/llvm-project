@@ -15,6 +15,7 @@
 #include "llvm/Support/ErrorHandling.h"
 
 #include <map>
+#include <string>
 #include <thread>
 #include <type_traits>
 
@@ -84,9 +85,25 @@ private:
 
   llvm::StringRef m_pretty_func;
 
+  /// The SB API method that was innermost before this one, restored when this
+  /// one returns.
+  llvm::StringRef m_previous_func;
+
   /// Whether this function call was the one crossing the API boundary.
   bool m_local_boundary = false;
 };
+
+/// Return the innermost SB API method running on this thread, as a qualified
+/// name such as "SBProcess::Continue", or an empty string if there is none.
+///
+/// This is the innermost call rather than the one that crossed the API
+/// boundary, so a script that LLDB called into while servicing an outer SB API
+/// call is attributed the call it made itself.
+std::string GetCurrentAPIMethod();
+
+/// Reduce a pretty function signature to its qualified name, dropping the
+/// return type, the parameters and the lldb namespace.
+std::string GetQualifiedFunctionName(llvm::StringRef pretty_func);
 } // namespace instrumentation
 } // namespace lldb_private
 

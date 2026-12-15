@@ -9,6 +9,7 @@
 #ifndef LLDB_UTILITY_POLICY_H
 #define LLDB_UTILITY_POLICY_H
 
+#include "lldb/Utility/Constraint.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <cassert>
@@ -30,6 +31,13 @@ class Stream;
 /// raw unwinder frames, while public clients see the augmented view. Rather
 /// than checking thread identity at every callsite, the private state thread
 /// pushes Policy::CreatePrivateState() and the rest follows from the policy.
+///
+/// Every Policy is also tagged with a Constraint::Scope, which names the kind
+/// of context it was pushed for and the constraints that apply there; see
+/// Constraint.h. A scope is to a Policy what a class is to its instances: the
+/// Policy is one such context on one thread. When LLDB pushes it to call user
+/// code, the Policy also names that code as its owner, so that a violation can
+/// be attributed to it.
 struct Policy {
   /// What view of the process this thread sees.
   enum class View {
@@ -38,7 +46,14 @@ struct Policy {
   };
 
   /// What operations this thread is allowed to perform.
-  /// Enforced at specific callsites, not by the policy itself.
+  /// Checked at specific callsites, not by the policy itself.
+  ///
+  /// TODO: These overlap with the constraints the policy's scope applies,
+  /// which is why Constraints.td marks run-all-threads and try-all-threads as
+  /// Existing. Each capability should become a constraint that the scopes that
+  /// need it apply, checked at its chokepoint through
+  /// Debugger::CheckConstraint, so that a Policy only carries its view, its
+  /// scope, the constraints applied so far and its owner.
   struct Capabilities {
     bool can_evaluate_expressions = true;
     /// Whether expression evaluation may resume all threads to avoid
@@ -66,6 +81,33 @@ struct Policy {
   View view = View::Public;
   Capabilities capabilities;
 
+  /// The scope of the context this policy was pushed for.
+  Constraint::Scope constraint_scope = Constraint::Scope::Base;
+  /// The constraints applied so far: the ones this policy's scope applies,
+  /// and every one the policies below it apply. A chokepoint only has to test
+  /// the innermost policy's set, never walk the stack.
+  Constraint::Set constraints_applied;
+  /// The user code this policy was pushed for, or when it was pushed without
+  /// any, the owner of the policy below it.
+  Constraint::OwnerSP constraint_owner;
+  /// The method of \c constraint_owner LLDB called when it pushed this policy,
+  /// such as "handle_stop", or the module function, such as
+  /// "__lldb_init_module", or empty when the owner is a function. It points at
+  /// the string the pusher passed, which outlives this entry and every entry
+  /// pushed above it, because the pusher pops the policy before its call
+  /// returns.
+  llvm::StringRef constraint_owner_method;
+  /// The object this policy was pushed for, such as the Target that
+  /// __lldb_module_added_to_target was given, or nullptr. It is only compared
+  /// by identity, never dereferenced: a ByObject constraint this policy's scope
+  /// applies only covers an operation on this object, or on every object when
+  /// this is nullptr. It isn't inherited: each policy names its own.
+  const void *constraint_subject = nullptr;
+
+  bool AppliesConstraint(Constraint constraint) const {
+    return constraints_applied.test(constraint.GetIndex());
+  }
+
   /// @name Factories
   ///
   /// CreatePublicState is the baseline (returns default Policy{}). The
@@ -76,7 +118,29 @@ struct Policy {
   static Policy CreatePrivateState(
       PrivateStatePurpose purpose = PrivateStatePurpose::Default);
   static Policy CreatePublicStateRunningExpression();
-  static Policy CreateScriptedExtensionCall();
+  /// \p owner is the extension LLDB is calling, \p owner_method the method it
+  /// is calling, and \p scope the extension's own, such as ScriptedHookCall
+  /// for a scripted stop hook. Every scope LLDB calls an extension in applies
+  /// run-all-threads and try-all-threads, which is what the capabilities this
+  /// factory removes stand for.
+  static Policy CreateScriptedExtensionCall(
+      Constraint::OwnerSP owner = {},
+      Constraint::Scope scope = Constraint::Scope::ScriptedExtensionCall,
+      llvm::StringRef owner_method = {});
+  /// A policy that only tags the current one with \p scope, \p owner,
+  /// \p owner_method and \p subject, and adds the constraints \p scope
+  /// applies. It never changes view or capabilities, so pushing one can't
+  /// change what LLDB does.
+  ///
+  /// TODO: Observed scopes only exist because the other factories still set
+  /// Capabilities, and LLDB must not change behavior where it pushes one.
+  /// Once Capabilities are gone, the factories above only tag a policy with
+  /// their scope, and CreatePrivateState sets its view, so this becomes the
+  /// one way to push a scope and stops being "observed".
+  static Policy CreateObservedScope(Constraint::Scope scope,
+                                    Constraint::OwnerSP owner = {},
+                                    llvm::StringRef owner_method = {},
+                                    const void *subject = nullptr);
   /// @}
 
   void Dump(Stream &s) const;
@@ -142,12 +206,33 @@ public:
     return Guard();
   }
 
-  [[nodiscard]] Guard PushScriptedExtensionCall() {
-    Push(Policy::CreateScriptedExtensionCall());
+  [[nodiscard]] Guard PushScriptedExtensionCall(
+      Constraint::OwnerSP owner = {},
+      Constraint::Scope scope = Constraint::Scope::ScriptedExtensionCall,
+      llvm::StringRef owner_method = {}) {
+    Push(Policy::CreateScriptedExtensionCall(std::move(owner), scope,
+                                             owner_method));
     return Guard();
   }
 
+  [[nodiscard]] Guard PushObservedScope(Constraint::Scope scope,
+                                        Constraint::OwnerSP owner = {},
+                                        llvm::StringRef owner_method = {},
+                                        const void *subject = nullptr) {
+    Push(Policy::CreateObservedScope(scope, std::move(owner), owner_method,
+                                     subject));
+    return Guard();
+  }
+
+  /// How many policies on the stack have \p scope, which is how deep that
+  /// scope is nested on this thread. A chokepoint for a ByDepth constraint
+  /// checks it once this passes the constraint's limit.
+  size_t CountScopes(Constraint::Scope scope) const;
+
 private:
+  /// Capture reads the whole stack to take a snapshot of it.
+  friend struct Constraint::ViolationSnapshot;
+
   void Push(Policy policy) { m_stack.push_back(std::move(policy)); }
 
   void Pop() {

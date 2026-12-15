@@ -28,6 +28,7 @@ enum ActionType {
   GenOptionDefs,
   GenPropertyDefs,
   GenPropertyEnumDefs,
+  GenConstraintDefs,
 };
 
 static cl::opt<ActionType> Action(
@@ -41,7 +42,9 @@ static cl::opt<ActionType> Action(
                clEnumValN(GenPropertyDefs, "gen-lldb-property-defs",
                           "Generate lldb property definitions"),
                clEnumValN(GenPropertyEnumDefs, "gen-lldb-property-enum-defs",
-                          "Generate lldb property enum definitions")));
+                          "Generate lldb property enum definitions"),
+               clEnumValN(GenConstraintDefs, "gen-lldb-constraint-defs",
+                          "Generate lldb constraint definitions")));
 
 static bool LLDBTableGenMain(raw_ostream &OS, const RecordKeeper &Records) {
   switch (Action) {
@@ -59,6 +62,9 @@ static bool LLDBTableGenMain(raw_ostream &OS, const RecordKeeper &Records) {
     break;
   case GenPropertyEnumDefs:
     EmitPropertyEnumDefs(Records, OS);
+    break;
+  case GenConstraintDefs:
+    EmitConstraintDefs(Records, OS);
     break;
   }
   return false;

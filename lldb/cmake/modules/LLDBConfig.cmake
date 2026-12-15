@@ -113,6 +113,21 @@ set(LLDB_GLOBAL_INIT_DIRECTORY "" CACHE STRING
   "Path to the global lldbinit directory. Relative paths are resolved relative to the
   directory containing the LLDB library.")
 
+# What LLDB does with a constraint violation when the constraint-enforcement
+# setting is 'default'. The default, shadow, records violations in statistics
+# and the constraints log channel without printing anything or refusing any
+# operation.
+set(LLDB_CONSTRAINT_ENFORCEMENT_VALUES off shadow warn error)
+set(LLDB_CONSTRAINT_ENFORCEMENT_DEFAULT "shadow" CACHE STRING
+  "How LLDB handles constraint violations when the constraint-enforcement setting is 'default':
+  off, shadow, warn or error.")
+set_property(CACHE LLDB_CONSTRAINT_ENFORCEMENT_DEFAULT
+  PROPERTY STRINGS ${LLDB_CONSTRAINT_ENFORCEMENT_VALUES})
+if (NOT LLDB_CONSTRAINT_ENFORCEMENT_DEFAULT IN_LIST LLDB_CONSTRAINT_ENFORCEMENT_VALUES)
+  message(FATAL_ERROR "LLDB_CONSTRAINT_ENFORCEMENT_DEFAULT must be off, shadow, warn or error, "
+                      "not '${LLDB_CONSTRAINT_ENFORCEMENT_DEFAULT}'")
+endif()
+
 set(LLDB_DWO_DIAGNOSTIC_SUFFIX "Debugging will be degraded." CACHE STRING
   "Text appended to diagnostics when LLDB cannot locate DWO debug information files. Clients can
   customize this message with a URL or additional information to help users know how to fix or
